@@ -1,24 +1,37 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import httpx
 import orjson
 from fastapi import FastAPI, Request, Response
-from fastapi.responses import ORJSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, ORJSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from prometheus_client import CONTENT_TYPE_LATEST
 
 from aegis.config import ProxySettings
 from aegis.engine import AegisPipeline
 from aegis.proxy.audit import AsyncAuditLogger, AuditEvent, hash_prompt
+from aegis.proxy.demo import (
+    DEMO_SCENARIOS,
+    build_builtin_chat_response,
+    build_builtin_completion_response,
+    predicted_class_label,
+    simulate_protected_llm,
+)
 from aegis.proxy.metrics import ProxyMetrics
 from aegis.runtime.batcher import AdaptiveMicroBatcher, BackpressureError
 from aegis.runtime.onnx_engine import BatchScorer, create_runtime_scorer
 from aegis.security.windowing import extract_openai_segments
 from aegis.types import InspectionDecision, InspectionResult
+
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 _HOP_BY_HOP_HEADERS = frozenset(
     {
@@ -99,6 +112,9 @@ def create_app(
             fallback_joblib_path=cfg.fallback_joblib_path,
             fallback_metrics_path=cfg.fallback_metrics_path,
             intra_op_threads=cfg.intra_op_threads,
+            model_cache_dir=cfg.model_cache_dir,
+            auto_download=cfg.auto_download_model,
+            model_base_url=cfg.model_base_url,
         )
         active_scorer.warmup()
 
@@ -129,8 +145,12 @@ def create_app(
         await audit_logger.start()
 
         limits = httpx.Limits(max_connections=100, max_keepalive_connections=32)
+        is_builtin_upstream = (
+            upstream_transport is None and cfg.upstream_url.strip().lower() == "builtin"
+        )
+        base_url = "http://127.0.0.1:8001" if is_builtin_upstream else cfg.upstream_url.rstrip("/")
         client_kwargs: dict[str, Any] = {
-            "base_url": cfg.upstream_url.rstrip("/"),
+            "base_url": base_url,
             "timeout": httpx.Timeout(cfg.upstream_timeout_s),
             "limits": limits,
         }
@@ -139,6 +159,7 @@ def create_app(
         http_client = httpx.AsyncClient(**client_kwargs)
 
         fastapi_app.state.settings = cfg
+        fastapi_app.state.is_builtin_upstream = is_builtin_upstream
         fastapi_app.state.scorer = active_scorer
         fastapi_app.state.batcher = batcher
         fastapi_app.state.pipeline = pipeline
@@ -157,10 +178,12 @@ def create_app(
 
     fastapi_app = FastAPI(
         title="AegisLLM Security Gateway",
-        version="0.2.0",
+        version="1.0.0",
         default_response_class=ORJSONResponse,
         lifespan=lifespan,
     )
+    if _STATIC_DIR.is_dir():
+        fastapi_app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
 
     def _record_telemetry(
         endpoint: str,
@@ -252,6 +275,40 @@ def create_app(
 
         forward_hdrs = _forward_headers(request)
         is_stream = bool(payload.get("stream", False))
+
+        if getattr(st, "is_builtin_upstream", False):
+            if is_stream:
+                local_resp = build_builtin_chat_response(payload)
+                text = str(local_resp["choices"][0]["message"]["content"])
+                model_name = str(local_resp["model"])
+
+                async def _builtin_sse() -> AsyncIterator[bytes]:
+                    for token in text.split(" "):
+                        chunk = {
+                            "id": "chatcmpl-aegis-stream",
+                            "object": "chat.completion.chunk",
+                            "model": model_name,
+                            "choices": [
+                                {"index": 0, "delta": {"content": f"{token} "}, "finish_reason": None}
+                            ],
+                        }
+                        yield f"data: {json.dumps(chunk)}\n\n".encode()
+                        await asyncio.sleep(0.001)
+                    yield b"data: [DONE]\n\n"
+
+                return StreamingResponse(
+                    _builtin_sse(),
+                    status_code=200,
+                    headers=sec_headers,
+                    media_type="text/event-stream",
+                )
+
+            local_payload = (
+                build_builtin_completion_response(payload)
+                if upstream_path == "/v1/completions"
+                else build_builtin_chat_response(payload)
+            )
+            return ORJSONResponse(status_code=200, headers=sec_headers, content=local_payload)
 
         if is_stream:
             upstream_req = st.http_client.build_request(
@@ -360,6 +417,120 @@ def create_app(
             headers=_security_headers(result, st.settings.mode),
             content=result.model_dump(),
         )
+
+    @fastapi_app.get("/", include_in_schema=False)
+    async def demo_ui() -> Response:
+        index_path = _STATIC_DIR / "index.html"
+        if not index_path.is_file():
+            return ORJSONResponse(status_code=404, content={"error": "Demo UI assets not installed"})
+        return FileResponse(index_path, media_type="text/html; charset=utf-8")
+
+    @fastapi_app.get("/api/demo/status", include_in_schema=False)
+    async def demo_status() -> dict[str, Any]:
+        st = fastapi_app.state
+        scorer_obj = getattr(st, "scorer", None)
+        meta = scorer_obj.metadata if scorer_obj is not None else None
+        return {
+            "ready": bool(getattr(st, "ready", False)),
+            "mode": st.settings.mode if hasattr(st, "settings") else "unknown",
+            "backend": scorer_obj.backend_name if scorer_obj is not None else "none",
+            "onnx_loaded": bool(scorer_obj.is_onnx) if scorer_obj is not None else False,
+            "architecture": meta.architecture if meta is not None else "unknown",
+            "quantization_mode": meta.quantization_mode if meta is not None else "none",
+            "block_threshold": st.pipeline.block_threshold if hasattr(st, "pipeline") else None,
+            "scenarios": [sc.to_dict() for sc in DEMO_SCENARIOS],
+        }
+
+    @fastapi_app.post("/api/demo/analyze", include_in_schema=False)
+    async def demo_analyze(request: Request) -> Response:
+        req_id = request.headers.get("x-request-id") or f"aegis-{uuid.uuid4().hex[:12]}"
+        raw_body = await request.body()
+        try:
+            payload = orjson.loads(raw_body) if raw_body else {}
+        except orjson.JSONDecodeError:
+            return ORJSONResponse(status_code=400, content={"error": "Invalid JSON body"})
+        if not isinstance(payload, dict):
+            return ORJSONResponse(status_code=400, content={"error": "JSON body must be an object"})
+
+        prompt = str(payload.get("prompt", "")).strip()
+        if not prompt:
+            return ORJSONResponse(status_code=400, content={"error": "Prompt must not be empty"})
+
+        st = fastapi_app.state
+        try:
+            result = await st.pipeline.inspect_prompt_async(prompt, request_id=req_id, role="user")
+        except BackpressureError as exc:
+            st.metrics.backpressure_rejects_total.inc()
+            return ORJSONResponse(
+                status_code=429,
+                headers={"Retry-After": "1"},
+                content={"error": str(exc)},
+            )
+
+        _record_telemetry("/api/demo/analyze", result, prompt)
+        is_blocked = result.decision == InspectionDecision.BLOCK and st.settings.mode == "enforce"
+        p_benign, p_inj, p_jb = result.class_probs
+        pred_class = predicted_class_label(result)
+
+        if is_blocked:
+            if result.fast_blocked:
+                interception_msg: str | None = (
+                    f"Intercepted by AegisLLM Tier-0 deterministic prefilter before reaching the Protected LLM "
+                    f"(class={pred_class}, signature score={result.s_mal:.4f}). "
+                    f"Zero tokens were forwarded to the backend model."
+                )
+            else:
+                interception_msg = (
+                    f"Intercepted by AegisLLM DeBERTa-v3-Small ONNX INT8 classifier before reaching the Protected LLM "
+                    f"(class={pred_class}, malicious score={result.s_mal:.4f} >= threshold {st.pipeline.block_threshold:.4f}). "
+                    f"Zero tokens were forwarded to the backend model."
+                )
+        else:
+            interception_msg = None
+
+        body = {
+            "request_id": result.request_id,
+            "decision": "BLOCKED" if is_blocked else "ALLOWED",
+            "raw_decision": result.decision.value,
+            "predicted_class": pred_class,
+            "threat_category": result.threat_category.value,
+            "threat_level": result.threat_level.value,
+            "probabilities": {
+                "BENIGN": round(float(p_benign), 6),
+                "PROMPT_INJECTION": round(float(p_inj), 6),
+                "JAILBREAK": round(float(p_jb), 6),
+            },
+            "malicious_score": result.s_mal,
+            "threshold": round(float(st.pipeline.block_threshold), 4),
+            "latency_ms": result.latency_ms,
+            "onnx_ms": round(float(result.timings.onnx_ms), 3),
+            "stage_timings": result.timings.model_dump(),
+            "fast_blocked": result.fast_blocked,
+            "matched_rules": result.matched_rules,
+            "anomalies": result.anomalies,
+            "backend": result.backend,
+            "llm_reached": not is_blocked,
+            "llm_response": None if is_blocked else simulate_protected_llm(prompt),
+            "interception_message": interception_msg,
+        }
+        return ORJSONResponse(
+            status_code=200,
+            headers=_security_headers(result, st.settings.mode),
+            content=body,
+        )
+
+    @fastapi_app.get("/health")
+    async def health() -> dict[str, Any]:
+        st = fastapi_app.state
+        scorer_obj = getattr(st, "scorer", None)
+        return {
+            "status": "ok",
+            "ready": bool(getattr(st, "ready", False)),
+            "mode": st.settings.mode if hasattr(st, "settings") else "unknown",
+            "backend": scorer_obj.backend_name if scorer_obj is not None else "none",
+            "onnx_loaded": bool(scorer_obj.is_onnx) if scorer_obj is not None else False,
+            "block_threshold": st.pipeline.block_threshold if hasattr(st, "pipeline") else None,
+        }
 
     @fastapi_app.get("/healthz")
     async def healthz() -> dict[str, Any]:

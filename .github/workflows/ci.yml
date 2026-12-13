@@ -24,13 +24,13 @@ jobs:
           pip install --no-cache-dir -e ".[runtime,dev,bench]"
 
       - name: Ruff lint
-        run: ruff check src/aegis tests/test_engine.py tests/test_security_p1.py tests/test_proxy_p1.py tests/test_redteam.py
+        run: ruff check src/aegis tests/test_engine.py tests/test_security_p1.py tests/test_proxy_p1.py tests/test_demo_and_loader.py tests/test_redteam.py
 
       - name: Mypy strict check (src/aegis)
         run: mypy --strict --ignore-missing-imports src/aegis/
 
       - name: Run unit, proxy, and OWASP LLM01 red-team test suites
-        run: pytest -v tests/test_engine.py tests/test_security_p1.py tests/test_proxy_p1.py tests/test_redteam.py
+        run: pytest -v tests/test_engine.py tests/test_security_p1.py tests/test_proxy_p1.py tests/test_demo_and_loader.py tests/test_redteam.py
 
   docker-build:
     runs-on: ubuntu-latest
