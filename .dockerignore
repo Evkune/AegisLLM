@@ -7,7 +7,10 @@
 __pycache__
 *.pyc
 data/
-models/
+models/*
+!models/deberta_v3_small_aegis_v1/
+models/deberta_v3_small_aegis_v1/*
+!models/deberta_v3_small_aegis_v1/model_metadata.json
 notebooks/
 reports/
 benchmarks/

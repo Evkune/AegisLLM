@@ -1,5 +1,32 @@
 services:
+  aegis-proxy:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./models:/app/models:ro
+      - aegis_model_cache:/app/model_cache
+    environment:
+      AEGIS_MODE: "${AEGIS_MODE:-enforce}"
+      AEGIS_UPSTREAM_URL: "${AEGIS_UPSTREAM_URL:-builtin}"
+      AEGIS_MODEL_DIR: "/app/models/deberta_v3_small_aegis_v1"
+      AEGIS_MODEL_CACHE_DIR: "/app/model_cache"
+      AEGIS_AUTO_DOWNLOAD: "${AEGIS_AUTO_DOWNLOAD:-true}"
+      AEGIS_ALLOW_FALLBACK: "${AEGIS_ALLOW_FALLBACK:-true}"
+      AEGIS_INTRA_OP_THREADS: "${AEGIS_INTRA_OP_THREADS:-8}"
+      AEGIS_MAX_BATCH_SIZE: "4"
+      AEGIS_MAX_QUEUE_SIZE: "128"
+      AEGIS_AUDIT_FORMAT: "json"
+    deploy:
+      resources:
+        limits:
+          # Real ONNX INT8 RSS stabilizes at ~693-698 MB (393.5 MB unpruned 128k FP32 vocab + 41 MB INT8 backbone + ORT arena)
+          memory: 1024M
+
   mock-upstream:
+    profiles: ["observability"]
     image: python:3.11-slim
     working_dir: /app
     volumes:
@@ -16,33 +43,8 @@ services:
       timeout: 3s
       retries: 5
 
-  aegis-proxy:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    depends_on:
-      mock-upstream:
-        condition: service_healthy
-    ports:
-      - "8000:8000"
-    volumes:
-      - ./models:/app/models:ro
-    environment:
-      AEGIS_MODE: "enforce"
-      AEGIS_UPSTREAM_URL: "http://mock-upstream:8001"
-      AEGIS_MODEL_DIR: "/app/models/deberta_v3_small_aegis_v1"
-      AEGIS_ALLOW_FALLBACK: "true"
-      AEGIS_INTRA_OP_THREADS: "8"
-      AEGIS_MAX_BATCH_SIZE: "4"
-      AEGIS_MAX_QUEUE_SIZE: "128"
-      AEGIS_AUDIT_FORMAT: "json"
-    deploy:
-      resources:
-        limits:
-          # Real ONNX INT8 RSS stabilizes at ~693-698 MB (393.5 MB unpruned 128k FP32 vocab + 41 MB INT8 backbone + ORT arena)
-          memory: 1024M
-
   prometheus:
+    profiles: ["observability"]
     image: prom/prometheus:v2.54.1
     depends_on:
       - aegis-proxy
@@ -50,3 +52,6 @@ services:
       - "9090:9090"
     volumes:
       - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+volumes:
+  aegis_model_cache:

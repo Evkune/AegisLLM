@@ -60,7 +60,16 @@ Full 11-variant benchmark table, reliability diagram, confusion matrix, and leng
 
 ## Quickstart
 
-### 1. Run with Docker (326 MB Non-Root Runtime)
+### 1. Run with Docker Compose (Web UI + Built-In Offline LLM Simulator)
+
+```bash
+docker compose up --build
+```
+
+Open **`http://localhost:8000`** for the interactive AegisLLM Firewall demo UI (with 1-click scenarios, live pipeline flow, 3-class probabilities, CPU latency telemetry, and an offline simulated Protected LLM — zero API keys required). OpenAPI documentation stays available at `http://localhost:8000/docs`.
+
+- **Portable ONNX INT8 loading:** On first startup on a freshly cloned machine, if `models/deberta_v3_small_aegis_v1/model_int8_dynamic.onnx` is not present locally, AegisLLM automatically downloads and SHA-256-verifies the quantized weights and Rust tokenizer from the public GitHub Release (`v1.0.0-model`) into a persistent Docker volume (`aegis_model_cache`). You can also pre-fetch them manually via `python scripts/download_model.py`.
+- **Standalone container against a real upstream LLM (e.g. Ollama / vLLM / OpenAI):**
 
 ```bash
 docker build -t aegis-llm:prod .
@@ -71,7 +80,7 @@ docker run -d --name aegis-gateway -p 8000:8000 \
   aegis-llm:prod
 ```
 
-Or launch the full proxy + mock upstream + Prometheus stack: `docker compose up --build`.
+To also launch Prometheus and the external mock upstream container: `docker compose --profile observability up --build`.
 
 ### 2. Point Any OpenAI SDK Client at AegisLLM
 
