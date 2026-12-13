@@ -21,6 +21,9 @@ class ProxySettings(BaseModel):
     upstream_url: str = Field(default="http://127.0.0.1:8001")
     upstream_timeout_s: float = Field(default=60.0, gt=0.0)
     model_dir: Path = Field(default=Path("models/deberta_v3_small_aegis_v1"))
+    model_cache_dir: Path | None = Field(default=None)
+    auto_download_model: bool = Field(default=False)
+    model_base_url: str | None = Field(default=None)
     fallback_joblib_path: Path | None = Field(
         default=Path("models/baseline_tfidf_linearsvc.joblib")
     )
@@ -59,6 +62,11 @@ class ProxySettings(BaseModel):
         audit_path_env = os.environ.get("AEGIS_AUDIT_LOG_PATH")
         audit_path = Path(audit_path_env) if audit_path_env else None
 
+        cache_dir_env = os.environ.get("AEGIS_MODEL_CACHE_DIR")
+        cache_dir = Path(cache_dir_env) if cache_dir_env else None
+
+        model_base_url = os.environ.get("AEGIS_MODEL_BASE_URL") or None
+
         return cls(
             mode=mode,
             upstream_url=os.environ.get("AEGIS_UPSTREAM_URL", "http://127.0.0.1:8001"),
@@ -66,6 +74,10 @@ class ProxySettings(BaseModel):
             model_dir=Path(
                 os.environ.get("AEGIS_MODEL_DIR", "models/deberta_v3_small_aegis_v1")
             ),
+            model_cache_dir=cache_dir,
+            auto_download_model=os.environ.get("AEGIS_AUTO_DOWNLOAD", "true").lower()
+            in ("1", "true", "yes"),
+            model_base_url=model_base_url,
             allow_fallback=os.environ.get("AEGIS_ALLOW_FALLBACK", "true").lower()
             in ("1", "true", "yes"),
             block_threshold=block_thr,

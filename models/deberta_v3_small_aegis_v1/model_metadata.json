@@ -56,5 +56,18 @@
       }
     }
   },
+  "artifacts": {
+    "download_base_url": "https://github.com/Evkune/AegisLLM/releases/download/v1.0.0-model",
+    "files": {
+      "model_int8_dynamic.onnx": {
+        "sha256": "967004618123b30e7e66fc5d6d07152593da849e358c715a9ace2bdbeec0507d",
+        "size_bytes": 456070823
+      },
+      "tokenizer.json": {
+        "sha256": "40b244adff13af033491ed93e56c53ecfc9c652cde898ac62c09eebcad940f34",
+        "size_bytes": 8339974
+      }
+    }
+  },
   "git_sha": "colab-t4-final"
 }

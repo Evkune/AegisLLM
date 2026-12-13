@@ -340,13 +340,24 @@ def create_runtime_scorer(
     fallback_joblib_path: Path | None = None,
     fallback_metrics_path: Path | None = None,
     intra_op_threads: int | None = None,
+    model_cache_dir: Path | None = None,
+    auto_download: bool = False,
+    model_base_url: str | None = None,
 ) -> BatchScorer:
     """
-    Loads the production `OnnxSecurityEngine` when trained ONNX weights exist,
-    or falls back cleanly when `allow_fallback=True`.
+    Loads the production `OnnxSecurityEngine` when trained ONNX weights exist
+    (or after auto-downloading verified release artifacts when enabled),
+    falling back cleanly only when `allow_fallback=True`.
     """
-    model_dir = Path(model_dir)
-    meta_path = model_dir / "model_metadata.json"
+    from aegis.runtime.model_loader import resolve_model_dir
+
+    resolved_dir = resolve_model_dir(
+        model_dir=Path(model_dir),
+        cache_dir=model_cache_dir,
+        auto_download=auto_download,
+        base_url=model_base_url,
+    )
+    meta_path = resolved_dir / "model_metadata.json"
     primary_file = "model_int8_dynamic.onnx"
     if meta_path.exists():
         try:
@@ -358,16 +369,16 @@ def create_runtime_scorer(
         except (OSError, ValueError):
             pass
 
-    if (model_dir / primary_file).exists() and (model_dir / "tokenizer.json").exists():
+    if (resolved_dir / primary_file).exists() and (resolved_dir / "tokenizer.json").exists():
         return OnnxSecurityEngine(
-            model_dir=model_dir,
+            model_dir=resolved_dir,
             intra_op_threads=intra_op_threads,
             onnx_filename=primary_file,
         )
 
     if not allow_fallback:
         raise FileNotFoundError(
-            f"ONNX production model artifacts missing in {model_dir} and fallback is disabled."
+            f"ONNX production model artifacts missing in {resolved_dir} and fallback is disabled."
         )
 
     if fallback_joblib_path is not None and fallback_joblib_path.exists():
