@@ -81,3 +81,18 @@
 
 5. **Q: Your red-team report mentions an initial `66.7%` false positive rate on UUIDs/SHA/JWTs. How did you fix it without creating a security bypass?**  
    **A:** Real-model red-teaming exposed that SentencePiece shatters high-entropy UUIDv4, MD5/SHA-256, and JWT strings into ~45 rare subwords that look statistically identical to adversarial GCG suffixes. In `Canonicalizer._prepare_neural_view`, we mask verified non-ASCII hex digests, UUIDs, and valid 3-part JWTs strictly inside the neural view (`hex checksum`, `uuid value`, `jwt token`) **while still base64url-decoding JWT payload claims into secondary inspection views** so JWT claim smuggling is caught. Result: **`0/15` (`0.00%`) identifier FPR** while keeping **`0.00%` ASR (`210/210` attacks blocked)**.
+
+---
+
+## 6. Post-DOE Deployment Gate: FP32 Winner vs. ONNX INT8 Quantization Drift (`v1.0.0` Retained)
+
+Following the Milestone 2 2×2×5 factorial DOE (which identified `ce + distillation=off` as the FP32 winner on `NotInject` FPR and Macro-F1), we trained two 3-seed (`42, 1337, 2026`, 3 epochs, Greedy Model Soup) production `v1.1` candidates (`ce + off` with and without FGM) on an NVIDIA L4, exported them to **ONNX Dynamic INT8**, recalibrated $(T_{\text{int8}}, \tau_{95})$ strictly on Validation, and evaluated them against a blind production deployment gate (`Macro-F1 >= 0.925`, `FPR@95%TPR <= 0.40%`, and a clear reduction in `NotInject` FPR vs. `v1.0.0`):
+
+| Candidate (3-Seed Soup) | FP32 Macro-F1 | FP32 NotInject | **INT8 Macro-F1** | **INT8 FPR@95%TPR** | **INT8 NotInject** | **KL Drift (FP32→INT8)** | **FP32↔INT8 Parity** | Gate Verdict |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`v1.0.0-model` (`cs_afl + distill=on + FGM`)** | `0.9340` | `21.14%` | **`0.9263`** | **`0.29%`** | `26.55%` | **`0.0064`** | **`98.76%`** | **Retained in Prod** |
+| `v1.1-cand1` (`ce + distill=off + FGM`) | **`0.9377`** | **`18.58%`** | `0.9205` | `0.29%` | `25.96%` | `0.0321` (`5×` higher) | `97.27%` | Rejected (`F1 < 0.925`) |
+| `v1.1-cand2` (`ce + distill=off`, no FGM) | **`0.9410`** | `25.07%` | `0.9024` | `0.49%` | `31.27%` | `0.0458` (`7×` higher) | `96.85%` | Rejected (all gates) |
+
+**Engineering Takeaway:** While `ce + distill=off` confirms its FP32 superiority (`0.9377–0.9410` Macro-F1, `18.58%` NotInject FPR with FGM), removing teacher distillation produces sharper logits that suffer **`5×` to `7×` higher post-training INT8 quantization drift** (`KL = 0.0321–0.0458` vs. `0.0064`, `max_abs_diff = 3.83–3.98` vs. `2.27`). Teacher distillation + FGM act as implicit loss-landscape regularizers that preserve INT8 fidelity (`-0.77` F1 points vs. `-1.72` to `-3.86`). Enforcing the blind post-quantization gate prevented a production regression, so **`v1.0.0-model`** remains the deployed gateway artifact (with `ce + distill=on + FGM` or QAT identified as the targeted future upgrade path).
+
